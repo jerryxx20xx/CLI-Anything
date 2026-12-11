@@ -370,11 +370,17 @@ curl -s -H "$AUTH" -H 'Content-Type: application/json' -H 'Accept: image/png' \
 **"Chrome/Chromium was not found"**：安装浏览器，或设置
 `CLI_ANYTHING_CHROME_PATH`。
 
-**"Chrome exited during startup"**：在容器中或以 root 运行时，Chrome 需要
-`--no-sandbox`（root 会自动添加；其他情况请使用
+**"Chrome exited during startup (exit code N)"**：在容器中或以 root 运行时，
+Chrome 需要 `--no-sandbox`（root 会自动添加；其他情况请使用
 `browser start --no-sandbox`）。错误信息中带有 Chrome 日志的末尾部分，完整
-日志在 `~/.cli-anything-chrome/logs/<会话名>.log`。另一个 Chrome 正在使用
-同一个配置目录时也会出现同样的现象。
+日志在 `~/.cli-anything-chrome/logs/<会话名>.log`。
+
+**"Chrome exited right after launch (exit code 0) … already using this profile
+directory"**：Chrome 规定一个配置目录同一时间只能有一个浏览器。对于会话
+自己的配置目录，这种情况会自动处理：`browser start` 会重新接管已经在使用该
+目录的浏览器（结果中带有 `"adopted": true`），接管不了的残留浏览器则会被
+替换掉。只有在你用 `--profile` 指定了目录时才会看到这条信息——请关闭正在
+使用该目录的浏览器（例如你日常使用的 Chrome），或者换一个目录。
 
 **"Browser is not running for session …"**：运行 `browser start`，或使用
 `script run --auto-start` / `serve --auto-start`。

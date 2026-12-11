@@ -16,6 +16,15 @@ class ChromeNotFound(RuntimeError):
     """No Chrome-family executable could be located."""
 
 
+class ProfileInUse(RuntimeError):
+    """Chrome handed the launch over to another process using the same profile."""
+
+    def __init__(self, message: str, user_data_dir: str = "", pids=()):
+        super().__init__(message)
+        self.user_data_dir = user_data_dir
+        self.pids = list(pids)
+
+
 class JSError(RuntimeError):
     """JavaScript evaluated in the page threw."""
 

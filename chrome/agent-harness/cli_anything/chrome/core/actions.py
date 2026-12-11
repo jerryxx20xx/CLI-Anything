@@ -447,29 +447,47 @@ def browser_start(ctx, headless=True, port=0, window_size=None, user_agent=None,
         user_data_dir = tempfile.mkdtemp(prefix="cli-anything-chrome-")
     else:
         user_data_dir = str(Path(profile).expanduser()) if profile else str(session.default_profile_dir)
-    try:
-        info = backend.launch(
-            chrome, user_data_dir, port=port, headless=headless, window_size=window_size,
-            user_agent=user_agent, proxy=proxy, no_sandbox=no_sandbox, extra_args=arg or (),
-            url=url, log_path=str(session.log_path), timeout=timeout,
-        )
-    except Exception:
-        if temp_profile:
-            shutil.rmtree(user_data_dir, ignore_errors=True)
-        raise
+    # A browser may already own this profile without the session knowing
+    # (an interrupted start or stop, a deleted session file). Chrome allows one
+    # browser per profile, so launching another would fail or be handed over.
+    adopted = None if temp_profile else backend.adopt_running(user_data_dir)
+    if adopted:
+        info = adopted
+    else:
+        if not temp_profile and not profile:
+            # The session's own profile directory: whatever still holds it is a
+            # leftover of ours that can no longer be reached. Never done for a
+            # --profile the user chose (it could be their everyday browser).
+            for leftover in backend.profile_processes(user_data_dir):
+                backend.terminate_pid(leftover)
+        try:
+            info = backend.launch(
+                chrome, user_data_dir, port=port, headless=headless, window_size=window_size,
+                user_agent=user_agent, proxy=proxy, no_sandbox=no_sandbox, extra_args=arg or (),
+                url=url, log_path=str(session.log_path), timeout=timeout,
+            )
+        except Exception:
+            if temp_profile:
+                shutil.rmtree(user_data_dir, ignore_errors=True)
+            raise
     targets = backend.list_targets(info["host"], info["port"])
     session.clear_runtime()
     session.update(
         host=info["host"], port=info["port"], pid=info["pid"], owned=True,
         chrome_path=chrome, user_data_dir=user_data_dir, temp_profile=bool(temp_profile),
-        headless=bool(headless), log_path=str(session.log_path),
+        headless=("headless" in str(info["version"].get("Browser", "")).lower()
+                  if adopted else bool(headless)),
+        log_path=str(session.log_path),
         started_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         active_target=targets[0]["id"] if targets else None,
         browser=info["version"].get("Browser"),
     )
     ctx.forget_tab()
     autorun_mod.ensure_injector(session)
-    return {**_status(session), "already_running": False}
+    result = {**_status(session), "already_running": bool(adopted)}
+    if adopted:
+        result["adopted"] = True   # re-attached to a browser that was already serving the profile
+    return result
 
 
 @action("browser.connect", "Attach to a Chrome you started yourself with --remote-debugging-port.", [
@@ -504,6 +522,11 @@ def browser_stop(ctx):
     result: dict[str, Any] = {"session": session.name, "was_running": was_running}
     if owned:
         backend.stop(session.host, session.port, session.get("pid"))
+        # The recorded pid can be missing (adopted browser) or not the browser
+        # itself (Chrome handed the launch over): make sure nothing is left
+        # holding the profile, or the next start could not use it.
+        for leftover in backend.profile_processes(session.get("user_data_dir")):
+            backend.terminate_pid(leftover)
         if session.get("temp_profile") and session.get("user_data_dir"):
             shutil.rmtree(session.get("user_data_dir"), ignore_errors=True)
         result["stopped"] = was_running

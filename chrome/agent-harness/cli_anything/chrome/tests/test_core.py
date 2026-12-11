@@ -251,6 +251,190 @@ class TestProcessHelpers:
             backend.get_version("127.0.0.1", 1, timeout=1)
 
 
+# ── a profile that is already in use ─────────────────────────────
+
+class _FakeDevTools:
+    """Answers ``/json/version`` like a browser's debugging endpoint."""
+
+    def __enter__(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = json.dumps({"Browser": "FakeChrome/1.0"}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.httpd.server_address[1]
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        return self
+
+    def __exit__(self, *exc):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+def _fake_chrome(tmp_path, body: str) -> str:
+    """An executable that stands in for chrome and runs ``body`` (Python)."""
+    path = tmp_path / "fake-chrome"
+    path.write_text(f"#!{sys.executable}\nimport os, sys\n{body}\n", encoding="utf-8")
+    path.chmod(0o755)
+    return str(path)
+
+
+posix_only = pytest.mark.skipif(os.name == "nt", reason="uses a #! script as the fake browser")
+
+
+class TestProfileInUse:
+    def test_profile_processes_matches_the_exact_directory(self, tmp_path):
+        profile = tmp_path / "profiles" / "default"
+        sibling = tmp_path / "profiles" / "default2"
+        sleeper = "import time; time.sleep(60)"
+        mine = subprocess.Popen([sys.executable, "-c", sleeper, f"--user-data-dir={profile}"])
+        other = subprocess.Popen([sys.executable, "-c", sleeper, f"--user-data-dir={sibling}"])
+        try:
+            time.sleep(0.3)
+            assert backend.profile_processes(str(profile)) == [mine.pid]
+            assert backend.profile_processes(str(sibling)) == [other.pid]
+            assert backend.profile_processes(str(tmp_path / "profiles")) == []
+            assert backend.profile_processes(None) == []
+        finally:
+            for proc in (mine, other):
+                proc.kill()
+                proc.wait()
+        assert backend.profile_processes(str(profile)) == []
+
+    def test_profile_processes_survives_an_unreadable_process_table(self, monkeypatch):
+        def boom(_):
+            raise OSError("no process table")
+        monkeypatch.setattr(backend, "_profile_pids_posix", boom)
+        monkeypatch.setattr(backend, "_profile_pids_windows", boom)
+        assert backend.profile_processes("/some/profile") == []
+
+    def test_windows_process_query(self, monkeypatch):
+        """Pin the PowerShell query: it cannot be run here, so check what is sent."""
+        import re
+        sent = {}
+
+        def fake_run(argv, **kwargs):
+            sent["argv"], sent["kwargs"] = argv, kwargs
+            return types.SimpleNamespace(stdout="  1234\r\n5678\r\n\r\nnoise\r\n")
+
+        monkeypatch.setattr(backend.subprocess, "run", fake_run)
+        profile = r"C:\Users\My Name\.cli-anything-chrome\profiles\default"
+        assert backend._profile_pids_windows(profile) == [1234, 5678]
+
+        argv, script = sent["argv"], sent["argv"][-1]
+        assert argv[:4] == ["powershell", "-NoProfile", "-NonInteractive", "-Command"]
+        assert '"' not in script, "a double quote would need escaping on the command line"
+        assert "$_.ProcessId -ne $PID" in script            # never report the query itself
+        needle = sent["kwargs"]["env"]["CLI_ANYTHING_CHROME_NEEDLE"]
+        assert needle == "--user-data-dir=" + profile        # passed by environment, not by quoting
+        # the same boundary rule, replayed in Python: quote, whitespace or end of line
+        assert "'(' + [char]34 + '|\\s|$)'" in script
+        rule = re.compile(re.escape(needle) + r'("|\s|$)', re.IGNORECASE)
+        assert rule.search(f'chrome.exe "--user-data-dir={profile}" --no-first-run')
+        assert rule.search(f"chrome.exe --user-data-dir={profile.lower()}")
+        assert not rule.search(f'chrome.exe "--user-data-dir={profile}2" --no-first-run')
+
+    def test_adopt_running_needs_a_live_endpoint(self, tmp_path):
+        assert backend.adopt_running(str(tmp_path)) is None              # no port file
+        (tmp_path / "DevToolsActivePort").write_text("1\n/devtools/browser/x\n")
+        assert backend.adopt_running(str(tmp_path)) is None              # stale port file
+        (tmp_path / "DevToolsActivePort").write_text("not a port\n")
+        assert backend.adopt_running(str(tmp_path)) is None
+        with _FakeDevTools() as fake:
+            (tmp_path / "DevToolsActivePort").write_text(f"{fake.port}\n/devtools/browser/x\n")
+            found = backend.adopt_running(str(tmp_path))
+        assert found == {"pid": None, "host": "127.0.0.1", "port": fake.port,
+                         "version": {"Browser": "FakeChrome/1.0"}}
+
+    @posix_only
+    def test_launch_reports_profile_in_use_when_chrome_exits_zero(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(backend, "HANDOVER_GRACE", 0.4)
+        chrome = _fake_chrome(tmp_path, "sys.exit(0)")
+        profile = tmp_path / "profile"
+        started = time.monotonic()
+        with pytest.raises(errors.ProfileInUse) as caught:
+            backend.launch(chrome, str(profile), timeout=20)
+        assert time.monotonic() - started < 5, "must not wait for the full timeout"
+        message = str(caught.value)
+        assert "exit code 0" in message and str(profile) in message
+        assert "already using this profile" in message
+        assert caught.value.user_data_dir == str(profile) and caught.value.pids == []
+        assert errors.classify(caught.value) == (500, "runtime_error")
+
+    @posix_only
+    def test_launch_follows_a_hand_over(self, tmp_path, monkeypatch):
+        """The launched process exits 0, another one serves the endpoint."""
+        monkeypatch.setattr(backend, "HANDOVER_GRACE", 5.0)
+        profile = tmp_path / "profile"
+        with _FakeDevTools() as fake:
+            chrome = _fake_chrome(tmp_path, (
+                "profile = [a for a in sys.argv if a.startswith('--user-data-dir=')][0].split('=', 1)[1]\n"
+                f"open(os.path.join(profile, 'DevToolsActivePort'), 'w').write('{fake.port}\\n')\n"
+                "sys.exit(0)"))
+            info = backend.launch(chrome, str(profile), timeout=20)
+        assert info["port"] == fake.port and info["pid"] is None
+        assert info["version"] == {"Browser": "FakeChrome/1.0"}
+
+    @posix_only
+    def test_launch_reports_a_crash_with_its_exit_code_and_log(self, tmp_path):
+        chrome = _fake_chrome(tmp_path, "print('cannot open display'); sys.exit(3)")
+        with pytest.raises(RuntimeError) as caught:
+            backend.launch(chrome, str(tmp_path / "profile"), log_path=str(tmp_path / "c.log"), timeout=20)
+        assert not isinstance(caught.value, errors.ProfileInUse)
+        assert "exit code 3" in str(caught.value) and "cannot open display" in str(caught.value)
+
+    def _start(self, session, monkeypatch, tmp_path, **params):
+        monkeypatch.setattr(backend, "find_chrome", lambda explicit=None: "/nonexistent/chrome")
+        monkeypatch.setattr(autorun_mod, "ensure_injector", lambda *a, **k: False)
+        monkeypatch.setattr(backend, "list_targets", lambda host, port, pages_only=True: [{"id": "T1"}])
+        with ActionContext(session) as ctx:
+            return actions_mod.run_action(ctx, "browser.start", params)
+
+    def test_start_adopts_a_browser_already_serving_the_profile(self, tmp_path, monkeypatch):
+        session = Session("default", home=tmp_path)
+        session.default_profile_dir.mkdir(parents=True)
+        launched = []
+        monkeypatch.setattr(backend, "launch", lambda *a, **k: launched.append(a) or {})
+        with _FakeDevTools() as fake:
+            (session.default_profile_dir / "DevToolsActivePort").write_text(f"{fake.port}\n")
+            result = self._start(session, monkeypatch, tmp_path)
+            assert launched == [], "must not launch a second browser on the same profile"
+            assert result["adopted"] is True and result["already_running"] is True
+            assert result["port"] == fake.port and result["pid"] is None and result["owned"] is True
+
+    def test_start_clears_leftovers_only_for_the_sessions_own_profile(self, tmp_path, monkeypatch):
+        killed, seen = [], []
+
+        def fake_launch(chrome, user_data_dir, **kwargs):
+            seen.append(user_data_dir)
+            raise errors.ProfileInUse("in use", user_data_dir=user_data_dir, pids=[4242])
+
+        monkeypatch.setattr(backend, "launch", fake_launch)
+        monkeypatch.setattr(backend, "profile_processes", lambda d: [4242])
+        monkeypatch.setattr(backend, "terminate_pid", lambda pid, grace=5.0: killed.append(pid) or True)
+
+        session = Session("default", home=tmp_path)
+        with pytest.raises(errors.ProfileInUse):
+            self._start(session, monkeypatch, tmp_path)
+        assert killed == [4242] and seen == [str(session.default_profile_dir)]
+
+        killed.clear()
+        custom = tmp_path / "my-everyday-profile"
+        with pytest.raises(errors.ProfileInUse):
+            self._start(session, monkeypatch, tmp_path, profile=str(custom))
+        assert killed == [], "a profile the user chose may be their own browser: never kill it"
+
+
 # ── CDP client against a fake WebSocket ──────────────────────────
 
 class FakeTimeout(Exception):

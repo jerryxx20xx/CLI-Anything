@@ -1116,7 +1116,7 @@ Each application received complete, production-ready CLI interfaces — not demo
 <td>Browser API & Script Automation</td>
 <td><code>cli-anything-chrome</code></td>
 <td>Chrome DevTools Protocol (direct) + HTTP API</td>
-<td align="center">✅ <a href="chrome/agent-harness/">397</a></td>
+<td align="center">✅ <a href="chrome/agent-harness/">408</a></td>
 </tr>
 <tr>
 <td align="center"><strong><a href="web-yu-pri/agent-harness/">Web Yu-pri</a></strong></td>
@@ -1513,7 +1513,7 @@ cli-anything/
 ├── 🎵 audacity/agent-harness/           # Audacity CLI (161 tests)
 ├── wavetone/agent-harness/              # WaveTone CLI (32 tests: 30 default + 2 backend-gated e2e)
 ├── 🌐 browser/agent-harness/            # Browser CLI (DOMShell MCP, new)
-├── 🌐 chrome/agent-harness/             # Chrome CLI + HTTP API + script runner (397 tests: 310 unit + 87 E2E)
+├── 🌐 chrome/agent-harness/             # Chrome CLI + HTTP API + script runner (408 tests: 319 unit + 89 E2E)
 ├── 🌐 web-yu-pri/agent-harness/         # Japan Post Web Yu-pri CLI (new)
 ├── 📄 libreoffice/agent-harness/        # LibreOffice CLI (158 tests)
 ├── 🧹 openrefine/agent-harness/         # OpenRefine CLI (76 tests: 64 unit + 12 real backend e2e)

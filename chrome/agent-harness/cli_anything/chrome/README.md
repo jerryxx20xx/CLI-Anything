@@ -382,11 +382,18 @@ Treat the token like a password.
 **"Chrome/Chromium was not found"** — install a browser or set
 `CLI_ANYTHING_CHROME_PATH`.
 
-**"Chrome exited during startup"** — in containers and as root Chrome needs
-`--no-sandbox` (added automatically for root; otherwise pass
+**"Chrome exited during startup (exit code N)"** — in containers and as root
+Chrome needs `--no-sandbox` (added automatically for root; otherwise pass
 `browser start --no-sandbox`). The message includes the tail of Chrome's log;
-the full log is `~/.cli-anything-chrome/logs/<session>.log`. Another Chrome
-already using the same profile directory causes the same symptom.
+the full log is `~/.cli-anything-chrome/logs/<session>.log`.
+
+**"Chrome exited right after launch (exit code 0) … already using this profile
+directory"** — Chrome allows one browser per profile directory. For a
+session's own profile this is handled automatically: `browser start`
+re-attaches to a browser that is already serving the profile (the result has
+`"adopted": true`) and replaces one it can no longer reach. You only see this
+message for a directory you chose with `--profile` — close the browser that
+uses it (your everyday Chrome, for example) or pick another directory.
 
 **"Browser is not running for session …"** — run `browser start`, or use
 `script run --auto-start` / `serve --auto-start`.

@@ -22,7 +22,7 @@ from typing import Optional, Sequence
 from urllib.parse import quote
 
 from cli_anything.chrome.utils.cdp import CDPConnection
-from cli_anything.chrome.utils.errors import ChromeNotFound
+from cli_anything.chrome.utils.errors import ChromeNotFound, ProfileInUse
 
 ENV_CHROME_PATH = ("CLI_ANYTHING_CHROME_PATH", "CHROME_PATH", "CHROME_BIN")
 
@@ -339,6 +339,121 @@ def _tail(path: Optional[str], lines: int = 15) -> str:
         return ""
 
 
+# How long to keep looking for the debugging endpoint after the launched
+# process exited with code 0 (Chrome on Windows does that when it hands the
+# launch over to another process).
+HANDOVER_GRACE = 5.0
+
+
+def _same_path(a: str, b: str) -> bool:
+    return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+
+
+def _profile_pids_windows(user_data_dir: str) -> list[int]:  # pragma: no cover - Windows only
+    # The needle travels in an environment variable so no quoting can break it;
+    # [char]34 is a double quote (the argument is quoted when the path has spaces).
+    script = (
+        "$n = [regex]::Escape($env:CLI_ANYTHING_CHROME_NEEDLE) + '(' + [char]34 + '|\\s|$)'; "
+        "Get-CimInstance Win32_Process | "
+        "Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match $n } | "
+        "ForEach-Object { $_.ProcessId }"
+    )
+    env = dict(os.environ, CLI_ANYTHING_CHROME_NEEDLE=f"--user-data-dir={user_data_dir}")
+    out = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+        capture_output=True, text=True, timeout=20, env=env, stdin=subprocess.DEVNULL,
+        creationflags=0x08000000,  # CREATE_NO_WINDOW
+    ).stdout
+    return [int(line) for line in out.split() if line.strip().isdigit()]
+
+
+def _profile_pids_posix(user_data_dir: str) -> list[int]:
+    wanted = "--user-data-dir="
+    pids: list[int] = []
+    proc_root = Path("/proc")
+    if proc_root.is_dir() and (proc_root / "self" / "cmdline").exists():
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                argv = (entry / "cmdline").read_bytes().split(b"\0")
+            except OSError:
+                continue
+            for arg in argv:
+                text = arg.decode("utf-8", "replace")
+                if text.startswith(wanted) and _same_path(text[len(wanted):], user_data_dir):
+                    pids.append(int(entry.name))
+                    break
+        return pids
+    out = subprocess.run(["ps", "-e", "-ww", "-o", "pid=", "-o", "args="],   # macOS / BSD
+                         capture_output=True, text=True, timeout=10,
+                         stdin=subprocess.DEVNULL).stdout
+    needle = wanted + user_data_dir
+    for line in out.splitlines():
+        pid, _, args = line.strip().partition(" ")
+        at = args.find(needle)
+        if pid.isdigit() and at >= 0 and args[at + len(needle):at + len(needle) + 1] in ("", " "):
+            pids.append(int(pid))
+    return pids
+
+
+def profile_processes(user_data_dir: Optional[str]) -> list[int]:
+    """PIDs of processes started with exactly ``--user-data-dir=<user_data_dir>``.
+
+    Chrome allows one browser per profile directory, so these are the
+    processes of *the* browser that owns the profile. Best effort: any failure
+    to inspect the process table yields an empty list.
+    """
+    if not user_data_dir:
+        return []
+    try:
+        pids = (_profile_pids_windows(user_data_dir) if os.name == "nt"
+                else _profile_pids_posix(user_data_dir))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+    return sorted(pid for pid in set(pids) if pid != os.getpid())
+
+
+def read_devtools_port(user_data_dir: str) -> Optional[int]:
+    """The port Chrome wrote to ``<profile>/DevToolsActivePort``, if any."""
+    try:
+        first_line = (Path(user_data_dir) / "DevToolsActivePort").read_text(
+            encoding="utf-8").splitlines()[0].strip()
+        return int(first_line) or None
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def adopt_running(user_data_dir: str, host: str = "127.0.0.1") -> Optional[dict]:
+    """Find a browser that is already serving this profile.
+
+    Returns the same shape as :func:`launch` (with ``pid`` ``None``) when the
+    profile's ``DevToolsActivePort`` points at a live endpoint, else ``None``.
+    """
+    port = read_devtools_port(user_data_dir)
+    if not port:
+        return None
+    try:
+        version = get_version(host, port, timeout=1.5)
+    except RuntimeError:
+        return None
+    return {"pid": None, "host": host, "port": port, "version": version}
+
+
+def profile_in_use_message(user_data_dir: str, pids: Sequence[int] = (), tail: str = "") -> str:
+    lines = [
+        "Chrome exited right after launch (exit code 0) without opening a debugging port.",
+        "That is what Chrome does when another browser is already using this profile directory:",
+        f"  {user_data_dir}",
+    ]
+    if pids:
+        lines.append("Processes using it: " + ", ".join(str(pid) for pid in pids))
+    lines.append("Close that browser (or pick another profile with --profile / --temp-profile) and retry.")
+    if tail:
+        lines.append(f"--- chrome log ---\n{tail}")
+    return "\n".join(lines)
+
+
 def launch(chrome_path: str, user_data_dir: str, port: int = 0, headless: bool = True,
            window_size: Optional[str] = None, user_agent: Optional[str] = None,
            proxy: Optional[str] = None, no_sandbox: Optional[bool] = None,
@@ -346,7 +461,10 @@ def launch(chrome_path: str, user_data_dir: str, port: int = 0, headless: bool =
            log_path: Optional[str] = None, timeout: float = 30.0) -> dict:
     """Start Chrome detached and wait until its debugging endpoint answers.
 
-    Returns ``{"pid", "host", "port", "version"}``.
+    Returns ``{"pid", "host", "port", "version"}``. ``pid`` is ``None`` when
+    the launched process handed over to another one and exited.
+    Raises :class:`ProfileInUse` when the process exits with code 0 and no
+    endpoint appears: another browser owns the profile.
     """
     host = "127.0.0.1"
     Path(user_data_dir).mkdir(parents=True, exist_ok=True)
@@ -363,33 +481,40 @@ def launch(chrome_path: str, user_data_dir: str, port: int = 0, headless: bool =
 
     deadline = time.monotonic() + timeout
     found_port = int(port) if port else 0
+    handed_over = False
     while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            tail = _tail(log_path)
-            hint = ""
-            if "sandbox" in tail.lower():
-                hint = "\nHint: retry with --no-sandbox (containers / root) or set CLI_ANYTHING_CHROME_NO_SANDBOX=1."
-            raise RuntimeError(
-                f"Chrome exited during startup (exit code {proc.returncode}). "
-                f"The profile may be in use by another Chrome.{hint}"
-                + (f"\n--- chrome log ---\n{tail}" if tail else "")
-            )
+        if not handed_over and proc.poll() is not None:
+            if proc.returncode != 0:
+                tail = _tail(log_path)
+                hint = ""
+                if "sandbox" in tail.lower():
+                    hint = ("\nHint: retry with --no-sandbox (containers / root) "
+                            "or set CLI_ANYTHING_CHROME_NO_SANDBOX=1.")
+                raise RuntimeError(
+                    f"Chrome exited during startup (exit code {proc.returncode}).{hint}"
+                    + (f"\n--- chrome log ---\n{tail}" if tail else "")
+                )
+            # Exit code 0: the launch was passed to another process. Give that
+            # one a moment to publish its endpoint before giving up.
+            handed_over = True
+            deadline = min(deadline, time.monotonic() + HANDOVER_GRACE)
         if not found_port:
-            try:
-                first_line = port_file.read_text(encoding="utf-8").splitlines()[0].strip()
-                found_port = int(first_line)
-            except (OSError, IndexError, ValueError):
-                found_port = 0
+            found_port = read_devtools_port(user_data_dir) or 0
         if found_port:
             try:
                 version = get_version(host, found_port, timeout=1.0)
-                return {"pid": proc.pid, "host": host, "port": found_port, "version": version}
+                return {"pid": None if handed_over else proc.pid, "host": host,
+                        "port": found_port, "version": version}
             except RuntimeError:
                 pass
         time.sleep(0.1)
 
-    terminate_pid(proc.pid)
     tail = _tail(log_path)
+    if handed_over:
+        pids = profile_processes(user_data_dir)
+        raise ProfileInUse(profile_in_use_message(user_data_dir, pids, tail),
+                           user_data_dir=user_data_dir, pids=pids)
+    terminate_pid(proc.pid)
     raise RuntimeError(
         f"Chrome did not open its debugging port within {timeout:g}s."
         + (f"\n--- chrome log ---\n{tail}" if tail else "")

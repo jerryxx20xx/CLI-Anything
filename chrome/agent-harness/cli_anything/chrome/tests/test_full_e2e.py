@@ -290,6 +290,49 @@ class TestBrowserLifecycle:
         assert not os.path.exists(other["user_data_dir"]), "temporary profile should be deleted"
         assert chrome.json("browser", "status")["running"] is True
 
+    def test_start_reattaches_to_a_browser_the_session_lost_track_of(self, chrome, site):
+        """The session file is gone but the browser still owns the profile."""
+        from cli_anything.chrome.utils import chrome_backend as backend
+        home = chrome.environ["CLI_ANYTHING_CHROME_HOME"]
+        first = chrome.json("--session", "lost", "browser", "start")
+        profile = first["user_data_dir"]
+        try:
+            chrome.run("--session", "lost", "page", "open", site + "/form")
+            os.remove(os.path.join(home, "sessions", "lost.json"))
+            assert chrome.json("--session", "lost", "browser", "status")["running"] is False
+
+            again = chrome.json("--session", "lost", "browser", "start")
+            assert again["adopted"] is True and again["already_running"] is True
+            assert again["port"] == first["port"] and again["owned"] is True
+            assert len(backend.profile_processes(profile)) == 1, "no second browser on the profile"
+            # same browser, same page
+            assert chrome.json("--session", "lost", "page", "info")["title"] == "Form Page"
+        finally:
+            stopped = chrome.json("--session", "lost", "browser", "stop")
+        assert stopped["stopped"] is True
+        assert wait_until(lambda: backend.profile_processes(profile) == []), "browser left behind"
+        print(f"\n  re-attached on port {again['port']}; nothing left after stop")
+
+    def test_start_replaces_a_leftover_browser_it_cannot_reach(self, chrome):
+        """A browser holds the profile but its debugging port is unknown."""
+        from cli_anything.chrome.utils import chrome_backend as backend
+        home = chrome.environ["CLI_ANYTHING_CHROME_HOME"]
+        first = chrome.json("--session", "stale", "browser", "start")
+        profile = first["user_data_dir"]
+        try:
+            os.remove(os.path.join(home, "sessions", "stale.json"))
+            os.remove(os.path.join(profile, "DevToolsActivePort"))
+
+            again = chrome.json("--session", "stale", "browser", "start")
+            assert again["already_running"] is False and "adopted" not in again
+            assert again["pid"] != first["pid"]
+            assert backend.pid_alive(first["pid"]) is False, "the unreachable leftover must be gone"
+            assert backend.profile_processes(profile) == [again["pid"]]
+            assert chrome.json("--session", "stale", "js", "eval", "1 + 1")["value"] == 2
+        finally:
+            chrome.json("--session", "stale", "browser", "stop")
+        assert wait_until(lambda: backend.profile_processes(profile) == [])
+
 
 # ── navigation and reading ───────────────────────────────────────
 
