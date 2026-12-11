@@ -1,0 +1,38 @@
+# Log in once, then save the cookies so later (unattended) runs can skip the form.
+#
+#   export SITE_PASSWORD='...'
+#   cli-anything-chrome script run login-and-save-session.yaml \
+#       -v login_url=https://app.example.com/login -v user=me@example.com --auto-start
+#
+# Reuse the session later with:  cli-anything-chrome cookie import session-cookies.json
+name: login-and-save-session
+description: Fill a login form, wait for the signed-in page and export the cookies.
+vars:
+  login_url: https://app.example.com/login
+  user: me@example.com
+  user_field: "input[name=email]"
+  password_field: "input[type=password]"
+  submit: "button[type=submit]"
+  signed_in: "text=Sign out"          # something only visible after login
+  cookie_file: session-cookies.json
+defaults:
+  timeout: 30
+steps:
+  - action: page.open
+    url: ${login_url}
+  - action: dom.type
+    selector: ${user_field}
+    text: ${user}
+  - action: dom.type
+    selector: ${password_field}
+    text: ${env:SITE_PASSWORD}       # secrets come from the environment, not the file
+  - action: dom.click
+    selector: ${submit}
+  - id: wait-for-login
+    action: dom.wait
+    selector: ${signed_in}
+    retry: 1
+  - action: cookie.export
+    output: ${cookie_file}
+  - action: log
+    message: session saved to ${cookie_file}

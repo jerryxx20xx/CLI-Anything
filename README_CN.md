@@ -606,6 +606,13 @@ CLI-Anything 适用于任何有代码库的软件 —— 不限领域，不限�
 <td align="center"><a href="wavetone/agent-harness/">新增</a></td>
 </tr>
 <tr>
+<td align="center"><strong>🌐 Chrome</strong></td>
+<td>浏览器 API 与脚本自动化</td>
+<td><code>cli-anything-chrome</code></td>
+<td>Chrome DevTools Protocol（直连）+ HTTP API</td>
+<td align="center">✅ <a href="chrome/agent-harness/cli_anything/chrome/README_CN.md">397</a></td>
+</tr>
+<tr>
 <td align="center"><strong>📄 LibreOffice</strong></td>
 <td>办公套件（Writer、Calc、Impress）</td>
 <td><code>cli-anything-libreoffice</code></td>
@@ -830,6 +837,7 @@ cli-anything/
 ├── ✏️ inkscape/agent-harness/            # Inkscape CLI（202 项测试）
 ├── 🎵 audacity/agent-harness/           # Audacity CLI（161 项测试）
 ├── wavetone/agent-harness/              # WaveTone CLI（32 项测试：30 default + 2 backend-gated e2e）
+├── 🌐 chrome/agent-harness/             # Chrome CLI + HTTP API + 脚本运行器（397 项测试：310 单元 + 87 E2E）
 ├── 📄 libreoffice/agent-harness/        # LibreOffice CLI（158 项测试）
 ├── 📚 zotero/agent-harness/             # Zotero CLI（新增，支持文献导入）
 ├── 📓 joplin/agent-harness/             # Joplin CLI（134 测试：107 单元 + 27 e2e）

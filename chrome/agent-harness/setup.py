@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+from pathlib import Path
+from setuptools import setup, find_namespace_packages
+
+ROOT = Path(__file__).parent
+README = ROOT / "cli_anything/chrome/README.md"
+
+
+def read_readme():
+    try:
+        return README.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return ""
+
+
+setup(
+    name="cli-anything-chrome",
+    version="1.0.0",
+
+    author="CLI Anything Contributors",
+    description=(
+        "Chrome as an API: CLI, HTTP API, script runner and auto-run user scripts "
+        "over the Chrome DevTools Protocol"
+    ),
+    long_description=read_readme(),
+    long_description_content_type="text/markdown",
+
+    url="https://github.com/HKUDS/CLI-Anything",
+    project_urls={
+        "Homepage": "https://github.com/HKUDS/CLI-Anything",
+        "Issues": "https://github.com/HKUDS/CLI-Anything/issues",
+    },
+
+    license="Apache-2.0",
+
+    packages=find_namespace_packages(include=["cli_anything.*"]),
+    python_requires=">=3.10",
+
+    install_requires=[
+        "click>=8.1,<9.0",
+        "prompt-toolkit>=3.0,<4.0",
+        "websocket-client>=1.6,<2.0",
+    ],
+
+    extras_require={
+        "yaml": ["pyyaml>=6.0"],
+        "dev": [
+            "pytest>=7",
+            "pytest-cov>=4",
+            "pyyaml>=6.0",
+            "build",
+            "twine",
+        ],
+    },
+
+    entry_points={
+        "console_scripts": [
+            "cli-anything-chrome=cli_anything.chrome.chrome_cli:main",
+        ],
+    },
+
+    package_data={
+        "cli_anything.chrome": ["skills/*.md"],
+    },
+
+    include_package_data=True,
+    zip_safe=False,
+
+    keywords="cli chrome chromium browser automation cdp devtools http-api userscript ai-agent",
+
+    classifiers=[
+        "Development Status :: 4 - Beta",
+        "Intended Audience :: Developers",
+        "Topic :: Internet :: WWW/HTTP :: Browsers",
+        "Topic :: Software Development :: Testing",
+        "Topic :: Software Development :: Libraries :: Python Modules",
+        "License :: OSI Approved :: Apache Software License",
+
+        "Programming Language :: Python :: 3 :: Only",
+        "Programming Language :: Python :: 3.10",
+        "Programming Language :: Python :: 3.11",
+        "Programming Language :: Python :: 3.12",
+    ],
+)

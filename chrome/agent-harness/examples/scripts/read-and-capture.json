@@ -1,0 +1,58 @@
+{
+  "name": "read-and-capture",
+  "description": "Open a page, check its heading, collect its links and save a full-page screenshot.",
+  "vars": {
+    "url": "https://example.com/",
+    "expect": "Example",
+    "out": "."
+  },
+  "defaults": {
+    "timeout": 20
+  },
+  "steps": [
+    {
+      "action": "page.open",
+      "url": "${url}",
+      "save_as": "page"
+    },
+    {
+      "action": "assert",
+      "value": "${page.status}",
+      "equals": 200,
+      "message": "page did not load"
+    },
+    {
+      "action": "dom.text",
+      "selector": "h1",
+      "save_as": "heading"
+    },
+    {
+      "action": "assert",
+      "value": "${heading}",
+      "contains": "${expect}"
+    },
+    {
+      "action": "js.run",
+      "code": "return [...document.links].slice(0, args.limit).map(a => ({text: a.textContent.trim(), href: a.href}));",
+      "args": {
+        "limit": 20
+      },
+      "save_as": "links"
+    },
+    {
+      "action": "log",
+      "message": "heading: ${heading}; first link: ${links.0.href}",
+      "on_error": "ignore"
+    },
+    {
+      "action": "capture.screenshot",
+      "output": "${out}/page.png",
+      "full_page": true
+    },
+    {
+      "action": "capture.pdf",
+      "output": "${out}/page.pdf",
+      "paper": "a4"
+    }
+  ]
+}

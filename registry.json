@@ -2,7 +2,7 @@
   "meta": {
     "repo": "https://github.com/HKUDS/CLI-Anything",
     "description": "CLI-Hub — Agent-native stateful CLI interfaces for softwares, codebases, and Web Services",
-    "updated": "2026-06-19"
+    "updated": "2026-12-11"
   },
   "clis": [
     {
@@ -1206,6 +1206,25 @@
         {
           "name": "achiya-automation",
           "url": "https://github.com/achiya-automation"
+        }
+      ]
+    },
+    {
+      "name": "chrome",
+      "display_name": "Chrome",
+      "version": "1.0.0",
+      "description": "Chrome/Chromium/Edge as an API over the DevTools Protocol — CLI, HTTP API, unattended JSON/YAML automation scripts and auto-run user scripts injected into every matching page; no extension, WebDriver or Node.js",
+      "requires": "Google Chrome, Chromium or Microsoft Edge",
+      "homepage": "https://www.google.com/chrome/",
+      "source_url": null,
+      "install_cmd": "pip install git+https://github.com/HKUDS/CLI-Anything.git#subdirectory=chrome/agent-harness",
+      "entry_point": "cli-anything-chrome",
+      "skill_md": "skills/cli-anything-chrome/SKILL.md",
+      "category": "web",
+      "contributors": [
+        {
+          "name": "jerryxx20xx",
+          "url": "https://github.com/jerryxx20xx"
         }
       ]
     },

@@ -1,0 +1,43 @@
+{
+  "name": "watch-for-change",
+  "description": "Read one value from a page and fail (exit code 1) when it stops matching. Run it on a schedule: script run watch-for-change.json --repeat 0 --every 300 --auto-start",
+  "vars": {
+    "url": "https://example.com/",
+    "selector": "h1",
+    "pattern": "^Example",
+    "evidence": "last-check.png"
+  },
+  "defaults": {
+    "timeout": 20,
+    "retry": 2,
+    "retry_delay": 5
+  },
+  "steps": [
+    {
+      "action": "page.open",
+      "url": "${url}"
+    },
+    {
+      "action": "dom.text",
+      "selector": "${selector}",
+      "save_as": "value"
+    },
+    {
+      "action": "log",
+      "message": "${selector} = ${value}"
+    },
+    {
+      "action": "capture.screenshot",
+      "output": "${evidence}",
+      "on_error": "ignore"
+    },
+    {
+      "id": "check",
+      "action": "assert",
+      "value": "${value}",
+      "matches": "${pattern}",
+      "retry": 0,
+      "message": "value changed"
+    }
+  ]
+}
