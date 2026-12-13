@@ -7,7 +7,9 @@ SPF 抓取器 - 独立 GUI 版（多线程调度）
 使用：直接运行 python spf_gui.py
 """
 import sys, os, re, json, time, threading, queue, csv, traceback, random, subprocess
+import socket, ssl, http.client
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urljoin, urlparse
 
 try:
@@ -43,7 +45,7 @@ POLL_INTERVAL = 2.0
 DETAIL_OPEN_INTERVAL = 8.0           # 全局详情页打开间隔（秒），所有标签页共享
 LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "spf_gui_debug.log")
 
-APP_VERSION = "修复版 r2"              # 显示在窗口标题和日志第一行，用来确认运行的是哪个文件
+APP_VERSION = "修复版 r3"              # 显示在窗口标题和日志第一行，用来确认运行的是哪个文件
 START_WATCHDOG = 60.0                # 启动浏览器超过这么多秒还没结果，就在日志里报告卡在哪里
 
 SITE_HOST = "searchpeoplefree.com"
@@ -52,6 +54,11 @@ NAV_TIMEOUT = 30.0                   # 等页面开始加载的最长时间（�
 EVAL_TIMEOUT = 15.0                  # 单次 JS 执行的最长时间（秒）
 RETRY_PAUSE = 15.0                   # 开页失败后，隔多久再试（秒）
 MAX_OPEN_FAILS = 3                   # 同一个详情页连续开失败这么多次就放弃
+
+PROXY_TEST_URL = "https://api.ipify.org/"   # 测试代理用的网址：它只返回访问者的 IP
+PROXY_TEST_TIMEOUT = 10.0            # 测一个代理最多等多少秒
+PROXY_TEST_PARALLEL = 8              # 同时测几个代理
+CHROME_PROXY_SCHEMES = ("http", "https", "socks4", "socks5", "socks")   # Chrome 能用的代理类型
 
 # 导入代理管理模块
 from proxy_manager_新版本 import load_proxies, save_proxies, get_all_proxies, update_subscription, set_manual_proxies, set_subscription_url
@@ -160,6 +167,146 @@ def build_injection(script):
         + GM_SHIM + "\n;\n"
         + "(function () {\n" + script["src"] + "\n}).call(window);\nvoid 0;"
     )
+
+
+# ---------- 代理测试 ----------
+class ProxyTestError(Exception):
+    """代理不可用，str(e) 是给用户看的原因"""
+
+
+SOCKS5_ERRORS = {1: "代理内部错误", 2: "代理规则不允许", 3: "网络不可达", 4: "目标主机不可达",
+                 5: "目标拒绝连接", 6: "超时", 7: "不支持的命令", 8: "不支持的地址类型"}
+
+
+def parse_proxy(proxy):
+    """把代理地址拆成 (类型, 主机, 端口)。Chrome 用不了的写法抛 ProxyTestError。"""
+    text = str(proxy).strip()
+    if "://" not in text:
+        text = "http://" + text          # Chrome 对不带类型的地址按 http 代理处理
+    try:
+        u = urlparse(text)
+        scheme, host, port = u.scheme.lower(), u.hostname, u.port
+    except ValueError:
+        raise ProxyTestError("地址格式不对")
+    if scheme not in CHROME_PROXY_SCHEMES:
+        raise ProxyTestError(f"Chrome 不能直接用 {scheme}:// 节点（只支持 http、https、socks4、socks5），"
+                             "需要先用代理客户端转成本地端口")
+    if u.username or u.password:
+        raise ProxyTestError("地址里带账号密码，Chrome 的代理参数不支持这种写法")
+    if not host:
+        raise ProxyTestError("地址格式不对")
+    if port is None:
+        port = {"http": 80, "https": 443}.get(scheme, 1080)
+    return scheme, host, port
+
+
+def _recv_exact(sock, n):
+    data = b""
+    while len(data) < n:
+        chunk = sock.recv(n - len(data))
+        if not chunk:
+            raise ProxyTestError("代理中途断开了连接")
+        data += chunk
+    return data
+
+
+def open_tunnel(proxy, host, port, timeout):
+    """经代理连到 host:port，返回已经打通的 socket。不发送账号密码（和 Chrome 一样）。"""
+    scheme, phost, pport = parse_proxy(proxy)
+    sock = socket.create_connection((phost, pport), timeout=timeout)
+    try:
+        sock.settimeout(timeout)
+        if scheme in ("http", "https"):
+            if scheme == "https":
+                sock = ssl.create_default_context().wrap_socket(sock, server_hostname=phost)
+            sock.sendall(f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n".encode("ascii"))
+            head = b""
+            while b"\r\n\r\n" not in head:
+                chunk = sock.recv(4096)
+                if not chunk or len(head) > 65536:
+                    raise ProxyTestError("代理没有按 HTTP 代理的方式应答")
+                head += chunk
+            status = head.split(b"\r\n", 1)[0].decode("latin-1").strip()
+            code = (status.split() + ["", ""])[1]
+            if code == "407":
+                raise ProxyTestError("代理要求账号密码（407），Chrome 的代理参数给不了")
+            if code != "200":
+                raise ProxyTestError(f"代理拒绝了连接: {status[:80]}")
+        elif scheme in ("socks5", "socks"):
+            sock.sendall(b"\x05\x01\x00")                       # 只提供"不用密码"这一种方式
+            ver, method = _recv_exact(sock, 2)
+            if ver != 5:
+                raise ProxyTestError("对方不是 SOCKS5 代理")
+            if method != 0:
+                raise ProxyTestError("代理要求账号密码，Chrome 的代理参数给不了")
+            name = host.encode("idna")                           # 域名交给代理去解析
+            sock.sendall(b"\x05\x01\x00\x03" + bytes([len(name)]) + name + port.to_bytes(2, "big"))
+            ver, code, _, atyp = _recv_exact(sock, 4)
+            if code != 0:
+                raise ProxyTestError(f"SOCKS5 连接目标失败（{SOCKS5_ERRORS.get(code, '代码 %d' % code)}）")
+            _recv_exact(sock, {1: 4, 4: 16}.get(atyp) or _recv_exact(sock, 1)[0])
+            _recv_exact(sock, 2)
+        else:                                                    # socks4：域名在本机解析
+            ip = socket.inet_aton(socket.gethostbyname(host))
+            sock.sendall(b"\x04\x01" + port.to_bytes(2, "big") + ip + b"\x00")
+            reply = _recv_exact(sock, 8)
+            if reply[1] != 0x5A:
+                raise ProxyTestError(f"SOCKS4 连接目标失败（代码 {reply[1]}）")
+        return sock
+    except BaseException:
+        sock.close()
+        raise
+
+
+def test_proxy(proxy, url=None, timeout=None):
+    """测试一个代理能不能用。proxy 为 None 时测直连。
+
+    做法：经代理访问 PROXY_TEST_URL（返回访问者 IP 的网址）。
+    返回 (是否可用, 说明文字, 出口IP或None)。
+    """
+    url = url or PROXY_TEST_URL
+    timeout = timeout or PROXY_TEST_TIMEOUT
+    started = time.time()
+    sock = None
+    try:
+        u = urlparse(url)
+        host, port = u.hostname, u.port or (443 if u.scheme == "https" else 80)
+        if proxy:
+            sock = open_tunnel(proxy, host, port, timeout)
+        else:
+            sock = socket.create_connection((host, port), timeout=timeout)
+        sock.settimeout(timeout)
+        if u.scheme == "https":
+            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+        path = (u.path or "/") + ("?" + u.query if u.query else "")
+        sock.sendall((f"GET {path} HTTP/1.1\r\nHost: {u.netloc}\r\nUser-Agent: curl/8.0\r\n"
+                      "Accept: */*\r\nConnection: close\r\n\r\n").encode("ascii"))
+        response = http.client.HTTPResponse(sock)
+        response.begin()
+        body = response.read(2000).decode("utf-8", "replace").strip()
+        seconds = time.time() - started
+        if response.status != 200:
+            return False, f"能连上代理，但测试网址返回 {response.status}", None
+        ip = body.split()[0][:45] if body else ""
+        return True, f"出口 IP {ip or '未知'}，{seconds:.1f} 秒", ip or None
+    except ProxyTestError as e:
+        return False, str(e), None
+    except socket.timeout:
+        return False, f"超时（{timeout:.0f} 秒内没有响应）", None
+    except ConnectionRefusedError:
+        return False, "连接被拒绝（地址或端口不对，或者代理没有开）", None
+    except socket.gaierror:
+        return False, "域名解析失败", None
+    except ssl.SSLError as e:
+        return False, f"加密连接失败: {getattr(e, 'reason', None) or e}", None
+    except (OSError, http.client.HTTPException) as e:
+        return False, f"连不上: {e or type(e).__name__}", None
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
 
 
 LIST_RE = re.compile(r"^/find/([a-z0-9\-~]+?)(/p-\d+)?/?$", re.I)
@@ -875,6 +1022,8 @@ class App:
         proxy_btn_frame.pack(side="right")
         ttk.Button(proxy_btn_frame, text="保存代理", command=self.save_proxies).pack(fill="x", pady=2)
         ttk.Button(proxy_btn_frame, text="清空", command=lambda: self.proxy_txt.delete("1.0", "end")).pack(fill="x", pady=2)
+        self.btn_test_proxy = ttk.Button(proxy_btn_frame, text="测试代理", command=self.test_proxies)
+        self.btn_test_proxy.pack(fill="x", pady=2)
         
         # 订阅地址
         sub_frame = ttk.Frame(pf)
@@ -1005,6 +1154,55 @@ class App:
             self.update_proxy_status()
         else:
             messagebox.showerror("错误", result["message"])
+
+    def test_proxies(self):
+        """测试"开始"时会用到的那份代理列表（已保存的手动代理 + 订阅代理），结果写到日志"""
+        if getattr(self, "_proxy_testing", False):
+            return
+        proxies = [str(p).strip() for p in (get_all_proxies() or []) if str(p).strip()]
+        if not proxies:
+            self.emit_log("没有可测试的代理（先填好并点保存代理，或者更新订阅）")
+            return
+        try:
+            ni = int(self.spin_inst.get())
+        except Exception:
+            ni = 1
+        self._proxy_testing = True
+        self.btn_test_proxy.config(state="disabled")
+        self.emit_log(f"开始测试 {len(proxies)} 个代理（经代理访问 {PROXY_TEST_URL}，"
+                      f"每个最多等 {PROXY_TEST_TIMEOUT:.0f} 秒）…")
+        threading.Thread(target=self._run_proxy_test, args=(proxies, ni), daemon=True).start()
+
+    def _run_proxy_test(self, proxies, ni):
+        # 在后台线程里跑：这里只往队列里放消息，不直接碰界面控件
+        try:
+            ok, info, direct_ip = test_proxy(None)
+            self.emit_log(f"  直连（不走代理） {'✓' if ok else '✗'} {info}")
+            total, good = len(proxies), 0
+            results, shown = {}, 0
+            with ThreadPoolExecutor(max_workers=max(1, min(PROXY_TEST_PARALLEL, total))) as pool:
+                futures = {pool.submit(test_proxy, proxy): i for i, proxy in enumerate(proxies)}
+                for future in as_completed(futures):
+                    try:
+                        results[futures[future]] = future.result()
+                    except Exception as e:
+                        results[futures[future]] = (False, f"测试出错: {e}", None)
+                    # 同时测，但按列表顺序一行一行显示
+                    while shown in results:
+                        i, (ok, info, ip) = shown, results[shown]
+                        shown += 1
+                        good += 1 if ok else 0
+                        if ok and ip and ip == direct_ip:
+                            info += "  ⚠ 和直连的 IP 一样，代理可能没有起作用"
+                        who = f"实例{i} 用" if i < ni else "当前实例数用不到"
+                        addr = proxies[i] if len(proxies[i]) <= 60 else proxies[i][:57] + "…"
+                        self.emit_log(f"  代理{i + 1}/{total} {'✓' if ok else '✗'} {addr} → {info}（{who}）")
+            self.emit_log(f"代理测试完成: {good} 个可用，{total - good} 个不可用")
+        except Exception as e:
+            dlog("PROXY TEST ERR: " + traceback.format_exc())
+            self.emit_log(f"代理测试出错: {e}")
+        finally:
+            self.q.put(("proxy_test_done", None))
 
     def update_proxy_status(self):
         """更新代理状态显示"""
@@ -1151,6 +1349,9 @@ class App:
                     self.log_txt.config(state="disabled")
                 elif kind == "status":
                     self.refresh_conn()
+                elif kind == "proxy_test_done":
+                    self._proxy_testing = False
+                    self.btn_test_proxy.config(state="normal")
                 elif kind == "state":
                     rid = payload.get("rid", 0)
                     self.state_by_rid[rid] = payload
